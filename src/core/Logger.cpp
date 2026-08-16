@@ -90,6 +90,7 @@ bool Logger::sensors_serial_output_enabled_ = true;
 Logger::RecentEntry Logger::recent_[Logger::kRecentCapacity];
 size_t Logger::recent_head_ = 0;
 size_t Logger::recent_count_ = 0;
+uint32_t Logger::recent_seq_ = 0;
 Logger::RecentEntry Logger::recent_alerts_[Logger::kRecentAlertCapacity];
 size_t Logger::recent_alert_head_ = 0;
 size_t Logger::recent_alert_count_ = 0;
@@ -195,13 +196,19 @@ void Logger::storeRecent(Level level, const char *tag, const char *message) {
         message_buf[sizeof(message_buf) - 1] = '\0';
     }
 
+    uint32_t next_seq = recent_seq_ + 1;
+    if (next_seq == 0) {
+        next_seq = 1;
+    }
     const bool stored_recent =
         storeRecentInBuffer(recent_, kRecentCapacity, recent_head_, recent_count_,
-                            level, tag_buf, message_buf, now_ms);
+                            level, tag_buf, message_buf, now_ms, next_seq);
 
     if (stored_recent) {
+        recent_seq_ = next_seq;
         RecentEntry entry{};
         entry.ms = now_ms;
+        entry.seq = next_seq;
         entry.level = level;
         strncpy(entry.tag, tag_buf, sizeof(entry.tag) - 1);
         entry.tag[sizeof(entry.tag) - 1] = '\0';
@@ -251,6 +258,7 @@ void Logger::resetRecentForTest() {
     memset(recent_alerts_, 0, sizeof(recent_alerts_));
     recent_head_ = 0;
     recent_count_ = 0;
+    recent_seq_ = 0;
     recent_alert_head_ = 0;
     recent_alert_count_ = 0;
     recent_alert_seq_ = 0;

@@ -14,9 +14,11 @@ namespace {
 Logger::RecentEntry make_entry(uint32_t ms,
                                Logger::Level level,
                                const char *tag,
-                               const char *message) {
+                               const char *message,
+                               uint32_t seq = 0) {
     Logger::RecentEntry entry{};
     entry.ms = ms;
+    entry.seq = seq;
     entry.level = level;
     if (tag) {
         strncpy(entry.tag, tag, sizeof(entry.tag) - 1);
@@ -52,10 +54,10 @@ void test_web_events_utils_fill_recent_errors_json_filters_and_limits() {
 
 void test_web_events_utils_fill_events_json_uses_web_event_rules_and_fallbacks() {
     const Logger::RecentEntry entries[] = {
-        make_entry(10, Logger::Debug, "UI", "skip debug"),
-        make_entry(20, Logger::Info, "WiFi", "connected"),
-        make_entry(30, Logger::Info, "Mem", "skip mem"),
-        make_entry(40, Logger::Warn, "", ""),
+        make_entry(10, Logger::Debug, "UI", "skip debug", 1),
+        make_entry(20, Logger::Info, "WiFi", "connected", 2),
+        make_entry(30, Logger::Info, "Mem", "skip mem", 3),
+        make_entry(40, Logger::Warn, "", "", 4),
     };
 
     ArduinoJson::JsonDocument doc;
@@ -65,6 +67,8 @@ void test_web_events_utils_fill_events_json_uses_web_event_rules_and_fallbacks()
     TEST_ASSERT_EQUAL_UINT32(2, emitted);
     TEST_ASSERT_EQUAL_UINT32(2, doc["events"].size());
     TEST_ASSERT_EQUAL_STRING("WiFi", doc["events"][0]["type"].as<const char *>());
+    TEST_ASSERT_EQUAL_UINT32(2, doc["events"][0]["seq"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(4, doc["events"][1]["seq"].as<uint32_t>());
     TEST_ASSERT_EQUAL_STRING("info", doc["events"][0]["severity"].as<const char *>());
     TEST_ASSERT_EQUAL_STRING("SYSTEM", doc["events"][1]["type"].as<const char *>());
     TEST_ASSERT_EQUAL_STRING("Event", doc["events"][1]["message"].as<const char *>());

@@ -57,6 +57,7 @@ private:
     static RecentEntry recent_[kRecentCapacity];
     static size_t recent_head_;
     static size_t recent_count_;
+    static uint32_t recent_seq_;
     static RecentEntry recent_alerts_[kRecentAlertCapacity];
     static size_t recent_alert_head_;
     static size_t recent_alert_count_;

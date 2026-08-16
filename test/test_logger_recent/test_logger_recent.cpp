@@ -74,6 +74,26 @@ void test_alert_duplicate_refreshes_sequence_without_adding_second_entry() {
     TEST_ASSERT_TRUE(alerts[0].seq > first_seq);
     TEST_ASSERT_EQUAL_UINT32(alerts[0].seq, Logger::latestRecentAlertSeq());
 }
+void test_recent_buffer_seq_is_monotonic_and_unchanged_on_dedup() {
+    Logger::log(Logger::Info, "WiFi", "connected");
+    advanceMillis(1);
+    Logger::log(Logger::Info, "MQTT", "subscribed");
+
+    Logger::RecentEntry recent[4];
+    size_t count = Logger::copyRecent(recent, 4);
+    TEST_ASSERT_EQUAL_UINT32(2, count);
+    TEST_ASSERT_TRUE(recent[0].seq > 0);
+    TEST_ASSERT_TRUE(recent[1].seq > recent[0].seq);
+    const uint32_t last_seq = recent[1].seq;
+
+    advanceMillis(1000);
+    Logger::log(Logger::Info, "MQTT", "subscribed");
+
+    count = Logger::copyRecent(recent, 4);
+    TEST_ASSERT_EQUAL_UINT32(2, count);
+    TEST_ASSERT_EQUAL_UINT32(last_seq, recent[1].seq);
+}
+
 void test_alert_buffer_excludes_soft_sensor_warnings() {
     Logger::log(Logger::Warn, "Sensors", "CO2 high: 1155 ppm");
     advanceMillis(1);
@@ -146,6 +166,7 @@ int main(int, char **) {
     RUN_TEST(test_alert_buffer_keeps_only_warn_and_error);
     RUN_TEST(test_alert_buffer_survives_info_churn);
     RUN_TEST(test_alert_duplicate_refreshes_sequence_without_adding_second_entry);
+    RUN_TEST(test_recent_buffer_seq_is_monotonic_and_unchanged_on_dedup);
     RUN_TEST(test_alert_buffer_excludes_soft_sensor_warnings);
     RUN_TEST(test_alert_buffer_preserves_hard_errors_during_soft_sensor_warn_churn);
     RUN_TEST(test_alert_buffer_keeps_sen66_internal_faults);

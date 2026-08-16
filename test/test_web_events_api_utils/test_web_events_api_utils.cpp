@@ -14,9 +14,11 @@ namespace {
 Logger::RecentEntry make_entry(uint32_t ms,
                                Logger::Level level,
                                const char *tag,
-                               const char *message) {
+                               const char *message,
+                               uint32_t seq = 0) {
     Logger::RecentEntry entry{};
     entry.ms = ms;
+    entry.seq = seq;
     entry.level = level;
     if (tag) {
         strncpy(entry.tag, tag, sizeof(entry.tag) - 1);
@@ -31,9 +33,9 @@ Logger::RecentEntry make_entry(uint32_t ms,
 
 void test_web_events_api_utils_fill_json_wraps_events_payload() {
     const Logger::RecentEntry entries[] = {
-        make_entry(10, Logger::Info, "WiFi", "connected"),
-        make_entry(20, Logger::Warn, "", ""),
-        make_entry(30, Logger::Debug, "UI", "skip debug"),
+        make_entry(10, Logger::Info, "WiFi", "connected", 7),
+        make_entry(20, Logger::Warn, "", "", 8),
+        make_entry(30, Logger::Debug, "UI", "skip debug", 9),
     };
 
     ArduinoJson::JsonDocument doc;
@@ -44,7 +46,9 @@ void test_web_events_api_utils_fill_json_wraps_events_payload() {
     TEST_ASSERT_EQUAL_UINT32(2, doc["count"].as<uint32_t>());
     TEST_ASSERT_EQUAL_UINT32(2, doc["events"].size());
     TEST_ASSERT_EQUAL_STRING("WiFi", doc["events"][0]["type"].as<const char *>());
+    TEST_ASSERT_EQUAL_UINT32(7, doc["events"][0]["seq"].as<uint32_t>());
     TEST_ASSERT_EQUAL_STRING("SYSTEM", doc["events"][1]["type"].as<const char *>());
+    TEST_ASSERT_EQUAL_UINT32(8, doc["events"][1]["seq"].as<uint32_t>());
 }
 
 int main(int, char **) {

@@ -50,6 +50,7 @@ uint32_t fillEventsJson(ArduinoJson::JsonArray events,
         }
         ArduinoJson::JsonObject item = events.add<ArduinoJson::JsonObject>();
         item["ts_ms"] = entry.ms;
+        item["seq"] = entry.seq;
         item["level"] = WebApiUtils::eventLevelText(entry.level);
         item["severity"] = WebApiUtils::eventSeverityText(entry.level);
         item["type"] = SystemEventPolicy::typeText(entry);
