@@ -378,6 +378,13 @@ const char kDashboardPageTemplateAp[] PROGMEM = R"HTML_DASH_AP(
     /* ── Events ── */
     .events-shell { padding: 16px 18px; }
     .events-title { margin-bottom: 12px; }
+    .events-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+    .events-head .events-title { margin-bottom: 0; }
+    .events-tools { display: flex; align-items: center; gap: 14px; }
+    .events-tools .toggle-row { gap: 10px; }
+    .log-capture-status { font-size: 11px; color: #6b7280; margin: -4px 0 10px; }
+    .log-session-divider { padding: 6px 0; margin-bottom: 8px; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #a5f3fc; border-top: 1px dashed rgba(165,243,252,.3); }
+    .log-meta-line { font-size: 11px; color: #6b7280; font-style: italic; padding: 3px 0; margin-bottom: 8px; }
     .events-list { display: flex; flex-direction: column; gap: 0; }
     .alert-item { display: flex; flex-direction: column; padding: 10px 14px; border-left: 4px solid; border-radius: 0 8px 8px 0; margin-bottom: 8px; }
     .alert-item.sev-warning { border-color: #eab308; background: rgba(234,179,8,.1); }
@@ -585,7 +592,17 @@ const char kDashboardPageTemplateAp[] PROGMEM = R"HTML_DASH_AP(
   <!-- === EVENTS === -->
   <div id="tab-events" class="tab-panel">
     <div class="card-g7 events-shell">
-      <div class="sg-title events-title">System Log</div>
+      <div class="events-head">
+        <div class="sg-title events-title">System Log</div>
+        <div class="events-tools">
+          <div class="toggle-row" id="logPersistToggle">
+            <span class="toggle-label">Persist log</span>
+            <div class="toggle-sw" id="logPersistSw"><div class="toggle-knob"></div></div>
+          </div>
+          <button class="btn btn-cyan" type="button" id="logDownloadBtn" disabled>Download log</button>
+        </div>
+      </div>
+      <div id="logCaptureStatus" class="log-capture-status" aria-live="polite" hidden></div>
       <div id="eventsList" class="events-list"><div class="no-data">Loading...</div></div>
     </div>
   </div>
@@ -1751,6 +1768,249 @@ function renderEvents(payload) {
   }).join('');
 
   el.innerHTML = items || '<div class="no-data">No events</div>';
+}
+
+// ─────────────────────────────────────────────
+// Events: browser-side log capture (Persist log)
+// ─────────────────────────────────────────────
+const LOG_CAPTURE_POLL_MS = 5000;
+const LOG_CAPTURE_MAX_LINES = 20000;
+const LOG_CAPTURE_RENDER_MAX = 200;
+// millis() wraps at ~49.7 days; uptime drops beyond this threshold are a wrap, not a reboot
+const LOG_CAPTURE_UPTIME_WRAP_S = 4200000;
+const logCapture = {
+  enabled: false,
+  lines: [],
+  dropped: 0,
+  bootCount: 1,
+  lastSeenSeq: 0,
+  lastTsMs: 0,
+  lastUptimeS: null,
+  deviceDown: false,
+  downSinceMs: 0,
+  fetchBusy: false,
+  timer: null,
+  renderKey: ''
+};
+
+function logCapturePushMeta(message) {
+  logCapture.lines.push({ kind: 'meta', wallMs: Date.now(), message, boot: logCapture.bootCount });
+}
+
+function logCaptureIngest(payload) {
+  const events = Array.isArray(payload && payload.events) ? payload.events : [];
+  const uptimeS = isNum(payload && payload.uptime_s) ? payload.uptime_s : null;
+  const newest = events.length ? events[events.length - 1] : null;
+  const newestSeq = (newest && isNum(newest.seq)) ? newest.seq : 0;
+
+  const seqReset = logCapture.lastSeenSeq > 0 && newestSeq > 0 && newestSeq < logCapture.lastSeenSeq;
+  const uptimeDropped = logCapture.lastUptimeS !== null && uptimeS !== null && uptimeS < logCapture.lastUptimeS;
+  const uptimeWrapLikely = uptimeDropped && !seqReset &&
+    logCapture.lastUptimeS > LOG_CAPTURE_UPTIME_WRAP_S && newestSeq >= logCapture.lastSeenSeq;
+  if (seqReset || (uptimeDropped && !uptimeWrapLikely)) {
+    logCapture.bootCount++;
+    logCapture.lines.push({ kind: 'boot', wallMs: Date.now(), boot: logCapture.bootCount });
+    logCapture.lastSeenSeq = 0;
+    logCapture.lastTsMs = 0;
+  }
+
+  const baseWallMs = (uptimeS !== null) ? (Date.now() - uptimeS * 1000) : null;
+  for (const e of events) {
+    const seq = (e && isNum(e.seq)) ? e.seq : 0;
+    const tsMs = (e && isNum(e.ts_ms)) ? e.ts_ms : 0;
+    if (seq > 0) {
+      if (seq <= logCapture.lastSeenSeq) continue;
+      logCapture.lastSeenSeq = seq;
+    } else if (tsMs <= logCapture.lastTsMs) {
+      continue; // firmware without seq support: append on timestamp advance only
+    }
+    logCapture.lastTsMs = tsMs;
+    logCapture.lines.push({
+      kind: 'log',
+      seq,
+      tsMs,
+      wallMs: baseWallMs !== null ? baseWallMs + tsMs : Date.now(),
+      severity: (e && typeof e.severity === 'string') ? e.severity : 'info',
+      level: (e && e.level) || '?',
+      type: (e && e.type) || 'SYSTEM',
+      message: (e && e.message) || 'Event',
+      boot: logCapture.bootCount
+    });
+  }
+  if (uptimeS !== null) logCapture.lastUptimeS = uptimeS;
+
+  const excess = logCapture.lines.length - LOG_CAPTURE_MAX_LINES;
+  if (excess > 0) {
+    logCapture.lines.splice(0, excess);
+    logCapture.dropped += excess;
+  }
+  updateLogCaptureStatus();
+}
+
+function updateLogCaptureStatus() {
+  const statusEl = document.getElementById('logCaptureStatus');
+  const dlBtn = document.getElementById('logDownloadBtn');
+  if (dlBtn) dlBtn.disabled = !logCapture.lines.length;
+  if (!statusEl) return;
+  if (!logCapture.enabled && !logCapture.lines.length) {
+    statusEl.hidden = true;
+    return;
+  }
+  const logCount = logCapture.lines.reduce((n, l) => n + (l.kind === 'log' ? 1 : 0), 0);
+  let text = (logCapture.enabled ? 'Capturing' : 'Capture paused') +
+    ' — ' + logCount + ' line' + (logCount === 1 ? '' : 's');
+  if (logCapture.bootCount > 1) text += ', ' + logCapture.bootCount + ' boot sessions';
+  if (logCapture.dropped > 0) text += ', ' + logCapture.dropped + ' oldest dropped';
+  if (logCapture.deviceDown) text += ' — device unreachable';
+  statusEl.textContent = text;
+  statusEl.hidden = false;
+}
+
+function formatWallClock(wallMs) {
+  const d = new Date(wallMs);
+  const p = n => String(n).padStart(2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function renderCapturedEvents() {
+  const el = document.getElementById('eventsList');
+  if (!el) return;
+  const key = logCapture.lines.length + ':' + logCapture.dropped + ':' + logCapture.deviceDown;
+  if (key === logCapture.renderKey) return;
+  logCapture.renderKey = key;
+  if (!logCapture.lines.length) {
+    el.innerHTML = '<div class="no-data">No events captured yet</div>';
+    return;
+  }
+  const severityClass = { warning:'sev-warning', danger:'sev-danger', critical:'sev-critical', info:'sev-info' };
+  const slice = logCapture.lines.slice(-LOG_CAPTURE_RENDER_MAX);
+  const parts = [];
+  for (let i = slice.length - 1; i >= 0; i--) {
+    const line = slice[i];
+    if (line.kind === 'boot') {
+      parts.push('<div class="log-session-divider">Boot session ' + line.boot + ' — ' +
+        esc(formatWallClock(line.wallMs)) + '</div>');
+    } else if (line.kind === 'meta') {
+      parts.push('<div class="log-meta-line">' + esc(line.message) + ' (' + esc(formatWallClock(line.wallMs)) + ')</div>');
+    } else {
+      const sevClass = severityClass[line.severity] || 'sev-info';
+      parts.push('<div class="alert-item ' + sevClass + '">' +
+        '<span class="alert-msg">' + esc(line.message) + '</span>' +
+        '<div class="alert-meta">' +
+          '<span class="alert-type">' + esc(line.type) + '</span>' +
+          '<span class="alert-time">' + esc(formatWallClock(line.wallMs)) + '</span>' +
+        '</div></div>');
+    }
+  }
+  if (logCapture.lines.length > LOG_CAPTURE_RENDER_MAX) {
+    parts.push('<div class="log-meta-line">Showing newest ' + LOG_CAPTURE_RENDER_MAX + ' of ' +
+      logCapture.lines.length + ' captured lines — use Download log for the full capture</div>');
+  }
+  el.innerHTML = parts.join('');
+}
+
+function logCapturePollTick() {
+  if (otaUploadInFlight || otaAwaitingDeviceOutcome || otaRestartPending) return;
+  if (logCapture.fetchBusy) return;
+  logCapture.fetchBusy = true;
+  getJson('/api/events').then(payload => {
+    if (logCapture.deviceDown) {
+      const downS = Math.max(1, Math.round((Date.now() - logCapture.downSinceMs) / 1000));
+      logCapture.deviceDown = false;
+      logCapturePushMeta('Device reachable again after ' + downS + 's');
+    }
+    logCaptureIngest(payload);
+    if (activeTab === 'events' && !document.hidden) renderCapturedEvents();
+  }).catch(() => {
+    if (!logCapture.enabled || logCapture.deviceDown) return;
+    logCapture.deviceDown = true;
+    logCapture.downSinceMs = Date.now();
+    logCapturePushMeta('Device unreachable — capture waiting');
+    updateLogCaptureStatus();
+    if (activeTab === 'events' && !document.hidden) renderCapturedEvents();
+  }).finally(() => {
+    logCapture.fetchBusy = false;
+  });
+}
+
+function scheduleLogCaptureTick(delayMs) {
+  if (logCapture.timer) clearTimeout(logCapture.timer);
+  logCapture.timer = setTimeout(() => {
+    logCapture.timer = null;
+    if (!logCapture.enabled) return;
+    try { logCapturePollTick(); } finally { scheduleLogCaptureTick(LOG_CAPTURE_POLL_MS); }
+  }, delayMs);
+}
+
+function stopLogCaptureTimer() {
+  if (logCapture.timer) {
+    clearTimeout(logCapture.timer);
+    logCapture.timer = null;
+  }
+}
+
+function setLogCaptureEnabled(on) {
+  if (logCapture.enabled === on) return;
+  logCapture.enabled = on;
+  updateToggleDom('logPersistSw', on);
+  logCapture.renderKey = '';
+  if (on) {
+    logCapturePushMeta('Capture started');
+    if (activeTab === 'events') renderCapturedEvents();
+    scheduleLogCaptureTick(0);
+  } else {
+    stopLogCaptureTimer();
+    logCapturePushMeta('Capture paused');
+    if (activeTab === 'events') refreshEvents().catch(() => {});
+  }
+  updateLogCaptureStatus();
+}
+
+function buildLogExportText() {
+  const p = n => String(n).padStart(2, '0');
+  const fmtDateTime = ms => {
+    const d = new Date(ms);
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  };
+  const logCount = logCapture.lines.reduce((n, l) => n + (l.kind === 'log' ? 1 : 0), 0);
+  const out = [];
+  out.push('# AURA system log capture');
+  out.push('# Exported: ' + new Date().toISOString() + '  Lines: ' + logCount +
+    (logCapture.dropped ? ' (' + logCapture.dropped + ' oldest dropped)' : ''));
+  out.push('# Timestamps are approximate (derived from device uptime at receipt)');
+  const first = logCapture.lines[0];
+  if (first && first.kind !== 'boot') {
+    out.push('===== Boot session ' + first.boot + ' =====');
+  }
+  for (const line of logCapture.lines) {
+    if (line.kind === 'boot') {
+      out.push('===== Boot session ' + line.boot + ' (detected ' + fmtDateTime(line.wallMs) + ') =====');
+    } else if (line.kind === 'meta') {
+      out.push('-- capture: ' + line.message + ' (' + fmtDateTime(line.wallMs) + ')');
+    } else {
+      out.push(fmtDateTime(line.wallMs) + ' [+' + (line.tsMs / 1000).toFixed(3) + 's] ' +
+        line.level + ' ' + line.type + '  ' + line.message);
+    }
+  }
+  return out.join('\n') + '\n';
+}
+
+function downloadCapturedLog() {
+  if (!logCapture.lines.length) return;
+  const p = n => String(n).padStart(2, '0');
+  const d = new Date();
+  const name = 'aura-log-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
+    p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.txt';
+  const blob = new Blob([buildLogExportText()], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 // ─────────────────────────────────────────────
@@ -3358,7 +3618,12 @@ async function refreshCharts() {
 async function refreshEvents() {
   if (otaUploadInFlight || otaAwaitingDeviceOutcome || otaRestartPending) return;
   const payload = await getJson('/api/events');
-  renderEvents(payload);
+  if (logCapture.enabled) {
+    logCaptureIngest(payload);
+    renderCapturedEvents();
+  } else {
+    renderEvents(payload);
+  }
   lastStateError = '';
 }
 
@@ -3372,7 +3637,7 @@ async function refreshActive() {
   }
   if (!document.hidden) {
     if (activeTab === 'charts')  { try { await refreshCharts(); } catch (_) {} }
-    if (activeTab === 'events')  { try { await refreshEvents(); } catch (_) {} }
+    if (activeTab === 'events' && !logCapture.enabled) { try { await refreshEvents(); } catch (_) {} }
     if (activeTab === 'sensors') { try { await refreshSensorHistory(); } catch (_) {} }
     if (activeTab === 'system')  { try { await refreshSdHistory({ silent: true }); } catch (_) {} }
   }
@@ -3404,7 +3669,10 @@ function selectTab(tab) {
     if (panel) panel.classList.toggle('active', id === tab);
   });
   if (tab === 'charts') refreshCharts().catch(() => {});
-  if (tab === 'events') refreshEvents().catch(() => {});
+  if (tab === 'events') {
+    if (logCapture.enabled) renderCapturedEvents();
+    else refreshEvents().catch(() => {});
+  }
   if (tab === 'sensors') refreshSensorHistory().catch(() => {});
   if (tab === 'system') refreshSdHistory().catch(() => {});
 }
@@ -3454,6 +3722,10 @@ document.getElementById('sdClearHistoryBtn').addEventListener('click', () => {
                      'Deleting history files...',
                      'History deleted.').catch(() => {});
 });
+document.getElementById('logPersistToggle').addEventListener('click', () => {
+  setLogCaptureEnabled(!logCapture.enabled);
+});
+document.getElementById('logDownloadBtn').addEventListener('click', downloadCapturedLog);
 
 initSettingsUI();
 initTimeSyncUI();
